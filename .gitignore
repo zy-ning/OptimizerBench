@@ -1,0 +1,28 @@
+# Cloned upstream repos (fetched separately on the bench host)
+repos/
+
+# Local Claude config / scratch
+.claude/
+
+# Paper PDFs and text extractions (external, copyrighted)
+paper_*.pdf
+paper_*.txt
+
+# Bench run artifacts
+bench_results/**/*.log
+bench_results/**/*.png
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+*.egg-info/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
