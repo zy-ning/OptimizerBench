@@ -21,8 +21,24 @@
 
 set -euo pipefail
 
+# NGC torch env quirks (see memory: reference-ngc-torch-env). Required before
+# any torchrun or python -c "import torch".
+export LD_LIBRARY_PATH="/opt/hpcx/ucx/lib:${LD_LIBRARY_PATH:-}"
+export PATH="/usr/local/cuda/bin:${PATH}"
+export TRITON_PTXAS_PATH="/usr/local/cuda/bin/ptxas"
+export TRITON_CUOBJDUMP_PATH="/usr/local/cuda/bin/cuobjdump"
+export TRITON_NVDISASM_PATH="/usr/local/cuda/bin/nvdisasm"
+export CPATH="/usr/local/cuda/include:${CPATH:-}"
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 NANOCHAT_REPO="$REPO_ROOT/repos/nanochat"
+
+# Use nanochat's uv venv (system-site-packages + rustbpe layered on top).
+# Created on 2026-05-28 after node change wiped /root/.cache and lost the
+# rustbpe pip install. .venv/bin/torchrun is a shim that calls venv python.
+if [ -x "$NANOCHAT_REPO/.venv/bin/python" ]; then
+    export PATH="$NANOCHAT_REPO/.venv/bin:$PATH"
+fi
 BENCH_DIR="$REPO_ROOT/bench/nanochat"
 RESULTS_DIR="$REPO_ROOT/bench_results/nanochat"
 mkdir -p "$RESULTS_DIR"
@@ -38,13 +54,35 @@ SHARDS="${SHARDS:-170}"
 
 # -----------------------------------------------------------------------------
 # Per-run NANOCHAT_BASE_DIR so each bench has isolated artefacts.
-export NANOCHAT_BASE_DIR="$HOME/.cache/nanochat_bench/${DATASET}"
+# Default to /mnt/3fs (shared filesystem, survives container/node changes)
+# rather than $HOME/.cache (which is local to /root and wiped on container
+# restart). Override with NANOCHAT_BENCH_CACHE_ROOT if needed.
+CACHE_ROOT="${NANOCHAT_BENCH_CACHE_ROOT:-/mnt/3fs/dots-pretrain/ningzhiyuan/.cache/nanochat_bench}"
+export NANOCHAT_BASE_DIR="$CACHE_ROOT/${DATASET}"
 mkdir -p "$NANOCHAT_BASE_DIR"
+
+# Checkpoint / resume support (for node-migration resilience).
+# MODEL_TAG gives each (optim,lr) its own checkpoint dir (default is just d$DEPTH,
+# which would collide across optims). SAVE_EVERY / RESUME_FROM thread into base_train.
+MODEL_TAG="${MODEL_TAG:-d${DEPTH}_${OPTIM}_lr${MATRIX_LR}}"
+SAVE_EVERY="${SAVE_EVERY:--1}"
+RESUME_FROM="${RESUME_FROM:--1}"
+# If CKPT_PERSIST_DIR is set, symlink base_checkpoints there (e.g. /mnt/3fs) so
+# checkpoints survive node migration even when NANOCHAT_BASE_DIR is on local /root.
+if [ -n "${CKPT_PERSIST_DIR:-}" ]; then
+    mkdir -p "$CKPT_PERSIST_DIR"
+    LOCAL_CKPT="$NANOCHAT_BASE_DIR/base_checkpoints"
+    if [ ! -L "$LOCAL_CKPT" ]; then
+        rm -rf "$LOCAL_CKPT"
+        ln -s "$CKPT_PERSIST_DIR" "$LOCAL_CKPT"
+    fi
+fi
 
 LOG_FILE="$RESULTS_DIR/${RUN}.log"
 echo "=== Bench config ===" | tee "$LOG_FILE"
 echo "OPTIM=$OPTIM  DATASET=$DATASET  DEPTH=$DEPTH  DPR=$DPR  DBS=$DBS  MATRIX_LR=$MATRIX_LR" | tee -a "$LOG_FILE"
 echo "RUN=$RUN  BASE_DIR=$NANOCHAT_BASE_DIR  LOG=$LOG_FILE" | tee -a "$LOG_FILE"
+echo "MODEL_TAG=$MODEL_TAG  SAVE_EVERY=$SAVE_EVERY  RESUME_FROM=$RESUME_FROM  CKPT_PERSIST_DIR=${CKPT_PERSIST_DIR:-<none>}" | tee -a "$LOG_FILE"
 echo "===================" | tee -a "$LOG_FILE"
 
 # -----------------------------------------------------------------------------
@@ -98,12 +136,16 @@ torchrun --standalone --nproc_per_node=4 -m scripts.base_train -- \
     --target-param-data-ratio="$DPR" \
     --device-batch-size="$DBS" \
     --matrix-lr="$MATRIX_LR" \
-    --run="$RUN" 2>&1 | tee -a "$LOG_FILE"
+    --model-tag="$MODEL_TAG" \
+    --save-every="$SAVE_EVERY" \
+    --resume-from-step="$RESUME_FROM" \
+    --run=dummy 2>&1 | tee -a "$LOG_FILE"
 
 # -----------------------------------------------------------------------------
 # Eval (val BPB + CORE).
 echo ">> Evaluating..." | tee -a "$LOG_FILE"
 torchrun --standalone --nproc_per_node=4 -m scripts.base_eval -- \
+    --model-tag="$MODEL_TAG" \
     --device-batch-size="$DBS" 2>&1 | tee -a "$LOG_FILE"
 
 popd >/dev/null

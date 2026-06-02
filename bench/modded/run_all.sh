@@ -11,6 +11,23 @@
 
 set -euo pipefail
 
+# This NGC torch build pulls in HPC-X UCC, which depends on UCX libs that
+# are not on the default loader path. Without this, `import torch` fails
+# with "undefined symbol: ucs_config_doc_nop".
+export LD_LIBRARY_PATH="/opt/hpcx/ucx/lib:${LD_LIBRARY_PATH:-}"
+# triton/inductor needs ptxas on PATH and its own env var. CUDA bin dir is
+# not on default PATH, and triton ignores PATH for ptxas — see triton/knobs.py
+# env_nvidia_tool, which reads TRITON_PTXAS_PATH or falls back to bundled bin.
+export PATH="/usr/local/cuda/bin:${PATH}"
+export TRITON_PTXAS_PATH="/usr/local/cuda/bin/ptxas"
+export TRITON_CUOBJDUMP_PATH="/usr/local/cuda/bin/cuobjdump"
+export TRITON_NVDISASM_PATH="/usr/local/cuda/bin/nvdisasm"
+# Triton/inductor jits a tiny C wrapper that #includes cuda.h. The triton
+# build command passes its own -I, but NOT -I/usr/local/cuda/include — so
+# without CPATH gcc bails with "fatal error: cuda.h: No such file or
+# directory". libcuda links fine through the default ld path.
+export CPATH="/usr/local/cuda/include:${CPATH:-}"
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BENCH_DIR="$REPO_ROOT/bench/modded"
 MODDED_REPO="$REPO_ROOT/repos/modded-nanogpt"

@@ -162,20 +162,18 @@ class GPT(nn.Module):
 ########################################
 
 def zeropower_via_newtonschulz5(G: Tensor) -> Tensor:
-    """RMNP (arXiv:2603.20527): per-row L2 normalization.
+    """RMNP (arXiv:2603.20527): per-row L2 normalization on the short axis.
 
-    Normalize each row of G to unit norm, then rescale by sqrt(n_cols) so
-    the per-row Frobenius scale matches what Muon would produce after the
-    Stiefel projection. Falls back to long-axis form for tall matrices to
-    match Muon's transpose convention (normalize the smaller side).
+    Transpose so the long axis is last, then unit-normalize each row.
+    Output Frobenius² = min(m,n). Combined with muon_update's
+    `* max(1, m/n)^0.5`, the final update has Frobenius² = m_orig,
+    matching Muon's NS5 output scale.
     """
     assert G.ndim >= 2
     X = G.bfloat16()
     if G.size(-2) > G.size(-1):
         X = X.mT
-    # Per-row L2 normalize then rescale by sqrt(cols).
     X = X / (X.norm(dim=-1, keepdim=True) + 1e-7)
-    X = X * (X.size(-1) ** 0.5)
     if G.size(-2) > G.size(-1):
         X = X.mT
     return X
