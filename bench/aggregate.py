@@ -51,17 +51,42 @@ def parse_modded_log(path: Path) -> dict:
 
 
 def parse_nanochat_log(path: Path) -> dict:
-    """Pull val_bpb, CORE, and tok/sec from a nanochat run log."""
-    out = dict(path=str(path), val_bpb=None, core=None, tok_per_sec=None,
+    """Pull final val_bpb, CORE, and tok/sec from a nanochat run log.
+
+    nanochat logs interleave training-step val_bpb (every 250 steps) with the
+    base_eval-stage metrics. We want the eval-stage numbers (last occurrence
+    of "val bpb: X" and "CORE metric: X" — the official downstream eval).
+    NaN values are returned as float('nan') so failed runs are flagged.
+    """
+    out = dict(path=str(path), val_bpb=None, val_bpb_train_end=None,
+               core=None, core_train_end=None, final_step=None,
                num_iters=None, total_tokens=None)
     text = path.read_text()
-    # val_bpb appears in lines like: "val_bpb 0.6432" or similar
-    m = re.search(r"val[_ ]bpb[^\d]+([\d.]+)", text, re.IGNORECASE)
-    if m:
-        out["val_bpb"] = float(m.group(1))
-    m = re.search(r"CORE[^\d]+([\d.]+)", text)
-    if m:
-        out["core"] = float(m.group(1))
+
+    # Final-step val_bpb during pretrain (e.g. "Step 04357 | Validation bpb: 0.747099").
+    step_bpbs = re.findall(r"Step\s+(\d+)\s*\|\s*Validation bpb:\s*([\d.]+|nan)",
+                           text, re.IGNORECASE)
+    if step_bpbs:
+        last_step, last_bpb = step_bpbs[-1]
+        out["final_step"] = int(last_step)
+        out["val_bpb_train_end"] = float(last_bpb)
+
+    # base_eval-stage "val bpb: X" — the official eval number.
+    eval_bpb = re.findall(r"^val bpb:\s*([\d.]+|nan)\s*$",
+                          text, re.MULTILINE | re.IGNORECASE)
+    if eval_bpb:
+        out["val_bpb"] = float(eval_bpb[-1])
+    elif step_bpbs:
+        out["val_bpb"] = float(last_bpb)
+
+    # base_eval-stage CORE — the LAST "CORE metric: X" in the log.
+    core_matches = re.findall(r"CORE metric:\s*([\d.]+|nan)", text, re.IGNORECASE)
+    if core_matches:
+        out["core"] = float(core_matches[-1])
+        # Also expose the pretrain-end CORE if it differs (one before the very last).
+        if len(core_matches) >= 2:
+            out["core_train_end"] = float(core_matches[-2])
+
     m = re.search(r"(\d+(?:\.\d+)?)\s*tok(?:ens)?[/ ]+s", text, re.IGNORECASE)
     if m:
         out["tok_per_sec"] = float(m.group(1))
@@ -123,6 +148,10 @@ def aggregate_modded() -> str:
     return "\n".join(lines) + "\n"
 
 
+def _is_nan(x):
+    return x is not None and isinstance(x, float) and x != x
+
+
 def aggregate_nanochat() -> str:
     rows = []
     for log in sorted((RESULTS / "nanochat").glob("bench_*.log")):
@@ -137,27 +166,43 @@ def aggregate_nanochat() -> str:
         rows.append(r)
     if not rows:
         return "## nanochat\n\n_no logs found_\n"
-    lines = [
-        "## nanochat pretrain — best LR per (optim, dataset)",
-        "",
-        "| Optim | Dataset | Best LR | val_bpb | CORE | tok/s | num_iters |",
-        "|---|---|---|---|---|---|---|",
-    ]
+
+    out = ["## nanochat pretrain — all runs", ""]
+    out.append("| Optim | Dataset | LR | val_bpb (eval) | val_bpb (train-end) | CORE (eval) | Status |")
+    out.append("|---|---|---|---|---|---|---|")
+    for r in sorted(rows, key=lambda r: (r["optim"], r["dataset"], r["lr"])):
+        bpb_eval = r["val_bpb"]
+        bpb_end = r["val_bpb_train_end"]
+        core = r["core"]
+        status = "ok"
+        if _is_nan(bpb_eval) or _is_nan(bpb_end):
+            status = "**NaN**"
+        elif bpb_eval is None:
+            status = "incomplete"
+        out.append(
+            f"| {r['optim']} | {r['dataset']} | {r['lr']:.3f} "
+            f"| {fmt(bpb_eval)} | {fmt(bpb_end)} | {fmt(core)} | {status} |"
+        )
+
+    out += ["", "## nanochat pretrain — best (non-NaN) LR per (optim, dataset)", ""]
+    out.append("| Optim | Dataset | Best LR | val_bpb (eval) | CORE | num_iters |")
+    out.append("|---|---|---|---|---|---|")
     by_key = defaultdict(list)
     for r in rows:
         by_key[(r["optim"], r["dataset"])].append(r)
     for (optim, dataset) in sorted(by_key):
-        candidates = [r for r in by_key[(optim, dataset)] if r["val_bpb"] is not None]
+        candidates = [r for r in by_key[(optim, dataset)]
+                      if r["val_bpb"] is not None and not _is_nan(r["val_bpb"])]
         if not candidates:
             best = by_key[(optim, dataset)][0]
         else:
             best = min(candidates, key=lambda r: r["val_bpb"])
-        lines.append(
-            f"| {optim} | {dataset} | {best['lr']:.5f} "
+        out.append(
+            f"| {optim} | {dataset} | {best['lr']:.3f} "
             f"| {fmt(best['val_bpb'])} | {fmt(best['core'])} "
-            f"| {fmt(best['tok_per_sec'], '.1f')} | {best.get('num_iters', '—')} |"
+            f"| {best.get('num_iters', '—')} |"
         )
-    return "\n".join(lines) + "\n"
+    return "\n".join(out) + "\n"
 
 
 def main():

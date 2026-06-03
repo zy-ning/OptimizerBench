@@ -238,13 +238,30 @@ def mousse_update(G: Tensor, M_buf: Tensor, state: dict, step: int,
         else:
             L_c = state["L"].clone()
             R_c = state["R"].clone()
-        # Trace normalization.
-        L_c.mul_(m_dim / L_c.trace())
-        R_c.mul_(n_dim / R_c.trace())
+        # Trace normalization, guarded against zero-grad layers (modded GPT
+        # zero-inits attn.proj / mlp.proj; at step 1 the empirical L can be
+        # rank-deficient with tiny trace -> m / trace blows up, eigh NaNs).
+        tr_L = L_c.trace().clamp_min(1e-12)
+        tr_R = R_c.trace().clamp_min(1e-12)
+        L_c.mul_(m_dim / tr_L)
+        R_c.mul_(n_dim / tr_R)
+        # Force exact symmetry (matmuls introduce tiny asymmetry under fp32).
+        L_c = 0.5 * (L_c + L_c.T)
+        R_c = 0.5 * (R_c + R_c.T)
         eye_m = torch.eye(m_dim, device=G.device, dtype=torch.float32)
         eye_n = torch.eye(n_dim, device=G.device, dtype=torch.float32)
-        eval_L, evec_L = torch.linalg.eigh(L_c + shampoo_epsilon * eye_m)
-        eval_R, evec_R = torch.linalg.eigh(R_c + shampoo_epsilon * eye_n)
+        L_pd = L_c + shampoo_epsilon * eye_m
+        R_pd = R_c + shampoo_epsilon * eye_n
+        try:
+            eval_L, evec_L = torch.linalg.eigh(L_pd)
+        except torch._C._LinAlgError:
+            U, S, _ = torch.linalg.svd(L_pd)
+            eval_L, evec_L = S, U
+        try:
+            eval_R, evec_R = torch.linalg.eigh(R_pd)
+        except torch._C._LinAlgError:
+            U, S, _ = torch.linalg.svd(R_pd)
+            eval_R, evec_R = S, U
         eval_L = _clean_eigenvalues(eval_L, shampoo_epsilon)
         eval_R = _clean_eigenvalues(eval_R, shampoo_epsilon)
         state["eig_L"] = (eval_L, evec_L)
@@ -279,7 +296,7 @@ def mousse_update(G: Tensor, M_buf: Tensor, state: dict, step: int,
 class Muon(torch.optim.Optimizer):
     """Mousse: Shampoo-whitened Muon. 2-D params only."""
     def __init__(self, params, lr=0.01, weight_decay=0.01, mu=0.95,
-                 shampoo_beta=0.95, shampoo_epsilon=1e-10,
+                 shampoo_beta=0.95, shampoo_epsilon=1e-4,
                  shampoo_update_freq=10, shampoo_alpha=0.125,
                  LR_correction=True, apply_norm=True, nesterov=False):
         assert isinstance(params, list) and len(params) >= 1 and isinstance(params[0], torch.nn.Parameter)

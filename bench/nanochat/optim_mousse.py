@@ -57,7 +57,7 @@ def _muon_update(p: Tensor, grad: Tensor, state: dict, group: dict) -> Tensor:
         state['eig_R'] = None
 
     shampoo_beta = group.get('shampoo_beta', 0.95)
-    shampoo_epsilon = group.get('shampoo_epsilon', 1e-10)
+    shampoo_epsilon = group.get('shampoo_epsilon', 1e-4)
     shampoo_update_freq = group.get('shampoo_update_freq', 10)
     shampoo_alpha = group.get('shampoo_alpha', 0.125)
     LR_correction = group.get('LR_correction', True)
@@ -83,12 +83,30 @@ def _muon_update(p: Tensor, grad: Tensor, state: dict, group: dict) -> Tensor:
         else:
             L_c = state['L'].clone()
             R_c = state['R'].clone()
-        L_c.mul_(m_dim / L_c.trace())
-        R_c.mul_(n_dim / R_c.trace())
+        # Trace normalization, guarded against zero-grad layers (modded/nanochat
+        # zero-init "proj" weights -> step-1 covariance can be rank-deficient
+        # with tiny trace; without clamp, m/trace blows up and eigh NaNs).
+        tr_L = L_c.trace().clamp_min(1e-12)
+        tr_R = R_c.trace().clamp_min(1e-12)
+        L_c.mul_(m_dim / tr_L)
+        R_c.mul_(n_dim / tr_R)
+        # Force exact symmetry (matmuls introduce tiny asymmetry under fp32).
+        L_c = 0.5 * (L_c + L_c.T)
+        R_c = 0.5 * (R_c + R_c.T)
         eye_m = torch.eye(m_dim, device=p.device, dtype=torch.float32)
         eye_n = torch.eye(n_dim, device=p.device, dtype=torch.float32)
-        eval_L, evec_L = torch.linalg.eigh(L_c + shampoo_epsilon * eye_m)
-        eval_R, evec_R = torch.linalg.eigh(R_c + shampoo_epsilon * eye_n)
+        L_pd = L_c + shampoo_epsilon * eye_m
+        R_pd = R_c + shampoo_epsilon * eye_n
+        try:
+            eval_L, evec_L = torch.linalg.eigh(L_pd)
+        except torch._C._LinAlgError:
+            U, S, _ = torch.linalg.svd(L_pd)
+            eval_L, evec_L = S, U
+        try:
+            eval_R, evec_R = torch.linalg.eigh(R_pd)
+        except torch._C._LinAlgError:
+            U, S, _ = torch.linalg.svd(R_pd)
+            eval_R, evec_R = S, U
         eval_L = _clean_eigenvalues(eval_L, shampoo_epsilon)
         eval_R = _clean_eigenvalues(eval_R, shampoo_epsilon)
         state['eig_L'] = (eval_L, evec_L)
